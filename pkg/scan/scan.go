@@ -295,8 +295,27 @@ func (s *Scanner) StartWorkers(ctx context.Context) {
 	}()
 }
 
+// WaitSent blocks until every packet enqueued by this scanner has left the send
+// queue, or ctx ends. Without it a scan could finish while probes are still
+// queued, which reads the same as their ports being closed.
+func (s *Scanner) WaitSent(ctx context.Context) {
+	if s.ListenHandler == nil || s.ListenHandler.pending == nil {
+		return
+	}
+	ticker := time.NewTicker(5 * time.Millisecond)
+	defer ticker.Stop()
+	for s.ListenHandler.pending.Load() > 0 {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+		}
+	}
+}
+
 // EnqueueICMP outgoing ICMP packets
 func (s *Scanner) EnqueueICMP(ip string, pkgtype PkgFlag) {
+	s.ListenHandler.addPending(1)
 	icmpPacketSend <- &PkgSend{
 		ListenHandler: s.ListenHandler,
 		ip:            ip,
@@ -306,6 +325,7 @@ func (s *Scanner) EnqueueICMP(ip string, pkgtype PkgFlag) {
 
 // EnqueueEthernet outgoing Ethernet packets
 func (s *Scanner) EnqueueEthernet(ip string, pkgtype PkgFlag) {
+	s.ListenHandler.addPending(1)
 	ethernetPacketSend <- &PkgSend{
 		ListenHandler: s.ListenHandler,
 		ip:            ip,
@@ -316,6 +336,7 @@ func (s *Scanner) EnqueueEthernet(ip string, pkgtype PkgFlag) {
 // EnqueueTCP outgoing TCP packets
 func (s *Scanner) EnqueueTCP(ip string, pkgtype PkgFlag, ports ...*port.Port) {
 	for _, port := range ports {
+		s.ListenHandler.addPending(1)
 		transportPacketSend <- &PkgSend{
 			ListenHandler: s.ListenHandler,
 			ip:            ip,
@@ -328,6 +349,7 @@ func (s *Scanner) EnqueueTCP(ip string, pkgtype PkgFlag, ports ...*port.Port) {
 // EnqueueTCP outgoing TCP packets
 func (s *Scanner) EnqueueUDP(ip string, ports ...*port.Port) {
 	for _, port := range ports {
+		s.ListenHandler.addPending(1)
 		transportPacketSend <- &PkgSend{
 			ListenHandler: s.ListenHandler,
 			ip:            ip,

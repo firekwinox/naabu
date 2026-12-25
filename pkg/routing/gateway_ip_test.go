@@ -3,6 +3,7 @@ package routing
 import (
 	"net"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 )
@@ -84,4 +85,29 @@ func TestGetGatewayMacCacheConcurrency(t *testing.T) {
 		require.Equal(t, "aa:bb:cc:dd:ee:ff", mac.String())
 	}
 	<-done
+}
+
+func TestLookupMac(t *testing.T) {
+	const cached, failed, unknown = "192.0.2.10", "192.0.2.11", "192.0.2.12"
+	gatewayMacMu.Lock()
+	GatewayMac[cached] = net.HardwareAddr{1, 2, 3, 4, 5, 6}
+	failedMac[failed] = time.Now()
+	gatewayMacMu.Unlock()
+	t.Cleanup(func() {
+		gatewayMacMu.Lock()
+		delete(GatewayMac, cached)
+		delete(failedMac, failed)
+		gatewayMacMu.Unlock()
+	})
+
+	mac, known := LookupMac(cached)
+	require.True(t, known)
+	require.Equal(t, "01:02:03:04:05:06", mac.String())
+
+	mac, known = LookupMac(failed)
+	require.Nil(t, mac)
+	require.Equal(t, failedMacTTL > 0, known, "a failure is only remembered where lookups block")
+
+	_, known = LookupMac(unknown)
+	require.False(t, known)
 }

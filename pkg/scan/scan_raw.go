@@ -224,6 +224,7 @@ func ICMPWriteWorker() {
 		case Ndp:
 			PingNdpRequestAsync(pkg.ip)
 		}
+		pkg.ListenHandler.addPending(-1)
 	}
 }
 
@@ -234,25 +235,46 @@ func EthernetWriteWorker(ch <-chan *PkgSend) {
 		case Arp:
 			ArpRequestAsync(pkg.ip)
 		}
+		pkg.ListenHandler.addPending(-1)
 	}
 }
 
 // TCPWriteWorker that sends out TCP|UDP packets
 func TransportWriteWorker() {
 	for pkg := range transportPacketSend {
-		SendAsyncPkg(pkg.ListenHandler, pkg.ip, pkg.port, pkg.flag)
+		var unresolved *unresolvedHopError
+		if errors.As(sendPkg(pkg.ListenHandler, pkg.ip, pkg.port, pkg.flag), &unresolved) {
+			waitingForMac.park(unresolved.hop, pkg)
+			continue
+		}
+		pkg.ListenHandler.addPending(-1)
 	}
 }
 
-// SendAsyncPkg sends a single packet to a port
+// SendAsyncPkg sends a single packet to a port, resolving the next hop first
+// when its MAC is needed and not known yet.
 func SendAsyncPkg(listenHandler *ListenHandler, ip string, p *port.Port, pkgFlag PkgFlag) {
+	var unresolved *unresolvedHopError
+	if !errors.As(sendPkg(listenHandler, ip, p, pkgFlag), &unresolved) {
+		return
+	}
+	if _, err := routing.GetGatewayMac(unresolved.hop); err != nil {
+		gologger.Debug().Msgf("could not find gateway MAC %s:%d: %s\n", ip, p.Port, err)
+		return
+	}
+	_ = sendPkg(listenHandler, ip, p, pkgFlag)
+}
+
+// sendPkg sends a single packet. It only returns an error when the packet was
+// not sent because the MAC of its next hop has to be resolved first.
+func sendPkg(listenHandler *ListenHandler, ip string, p *port.Port, pkgFlag PkgFlag) error {
 	isIP4 := iputil.IsIPv4(ip)
 	isIP6 := iputil.IsIPv6(ip)
 	isTCP := p.Protocol == protocol.TCP
 	isUDP := p.Protocol == protocol.UDP
 	switch {
 	case isIP4 && isTCP:
-		sendAsyncTCP4(listenHandler, ip, p, pkgFlag)
+		return sendAsyncTCP4(listenHandler, ip, p, pkgFlag)
 	case isIP4 && isUDP:
 		sendAsyncUDP4(listenHandler, ip, p, pkgFlag)
 	case isIP6 && isTCP:
@@ -260,9 +282,10 @@ func SendAsyncPkg(listenHandler *ListenHandler, ip string, p *port.Port, pkgFlag
 	case isIP6 && isUDP:
 		sendAsyncUDP6(listenHandler, ip, p, pkgFlag)
 	}
+	return nil
 }
 
-func sendAsyncTCP4(listenHandler *ListenHandler, ip string, p *port.Port, pkgFlag PkgFlag) {
+func sendAsyncTCP4(listenHandler *ListenHandler, ip string, p *port.Port, pkgFlag PkgFlag) error {
 	// Construct all the network layers we need.
 	var eth layers.Ethernet
 	ip4 := layers.IPv4{
@@ -285,12 +308,15 @@ func sendAsyncTCP4(listenHandler *ListenHandler, ip string, p *port.Port, pkgFla
 		itf, gateway, _, err := PkgRouter.RouteWithSrc(listenHandler.SourceHW, listenHandler.SourceIp4, ip4.DstIP)
 		if err != nil {
 			gologger.Debug().Msgf("could not find route to host %s:%d: %s\n", ip, p.Port, err)
-			return
+			return nil
 		}
 		dstMAC, err := linkDestinationMAC(gateway, ip4.DstIP)
+		if errors.As(err, new(*unresolvedHopError)) {
+			return err
+		}
 		if err != nil {
 			gologger.Debug().Msgf("could not find gateway MAC %s:%d: %s\n", ip, p.Port, err)
-			return
+			return nil
 		}
 
 		eth = layers.Ethernet{
@@ -313,10 +339,10 @@ func sendAsyncTCP4(listenHandler *ListenHandler, ip string, p *port.Port, pkgFla
 		}
 		if err != nil {
 			gologger.Debug().Msgf("could not find route to host %s:%d: %s\n", ip, p.Port, err)
-			return
+			return nil
 		} else if sourceIP == nil || itf == nil {
 			gologger.Debug().Msgf("could not find correct source ipv4 for %s:%d\n", ip, p.Port)
-			return
+			return nil
 		}
 		srcHW := listenHandler.SourceHW
 		if len(srcHW) == 0 {
@@ -324,12 +350,15 @@ func sendAsyncTCP4(listenHandler *ListenHandler, ip string, p *port.Port, pkgFla
 		}
 		if len(srcHW) == 0 {
 			gologger.Debug().Msgf("could not find source MAC for %s:%d\n", ip, p.Port)
-			return
+			return nil
 		}
 		dstMAC, err := linkDestinationMAC(gateway, ip4.DstIP)
+		if errors.As(err, new(*unresolvedHopError)) {
+			return err
+		}
 		if err != nil {
 			gologger.Debug().Msgf("could not find gateway MAC %s:%d: %s\n", ip, p.Port, err)
-			return
+			return nil
 		}
 		eth = layers.Ethernet{
 			EthernetType: layers.EthernetTypeIPv4,
@@ -347,10 +376,10 @@ func sendAsyncTCP4(listenHandler *ListenHandler, ip string, p *port.Port, pkgFla
 			_, _, sourceIP, err := PkgRouter.Route(ip4.DstIP)
 			if err != nil {
 				gologger.Debug().Msgf("could not find route to host %s:%d: %s\n", ip, p.Port, err)
-				return
+				return nil
 			} else if sourceIP == nil {
 				gologger.Debug().Msgf("could not find correct source ipv4 for %s:%d\n", ip, p.Port)
-				return
+				return nil
 			}
 			ip4.SrcIP = sourceIP
 		}
@@ -393,7 +422,7 @@ func sendAsyncTCP4(listenHandler *ListenHandler, ip string, p *port.Port, pkgFla
 	} else {
 		if listenHandler.TcpConn4 == nil {
 			gologger.Debug().Msgf("TcpConn4 is nil, cannot send packet to %s:%d\n", ip, p.Port)
-			return
+			return nil
 		}
 
 		err = sendWithConn(ip, listenHandler.TcpConn4, &tcp)
@@ -402,10 +431,12 @@ func sendAsyncTCP4(listenHandler *ListenHandler, ip string, p *port.Port, pkgFla
 	if err != nil {
 		gologger.Debug().Msgf("Can not send packet to %s:%d port: %s\n", ip, p.Port, err)
 	}
+	return nil
 }
 
-// linkDestinationMAC resolves the next-hop Ethernet address: the gateway when
-// routed, otherwise the on-link destination itself.
+// linkDestinationMAC returns the next-hop Ethernet address: the gateway when
+// routed, otherwise the on-link destination itself. It never blocks: when the
+// address is not known yet it returns an unresolvedHopError.
 func linkDestinationMAC(gateway, dst net.IP) (net.HardwareAddr, error) {
 	target := gateway
 	if target == nil || target.IsUnspecified() {
@@ -414,7 +445,15 @@ func linkDestinationMAC(gateway, dst net.IP) (net.HardwareAddr, error) {
 	if target == nil {
 		return nil, errors.New("no link destination")
 	}
-	return routing.GetGatewayMac(target.String())
+	hop := target.String()
+	mac, known := routing.LookupMac(hop)
+	if !known {
+		return nil, &unresolvedHopError{hop: hop}
+	}
+	if mac == nil {
+		return nil, fmt.Errorf("no arp reply from %s", hop)
+	}
+	return mac, nil
 }
 
 func sendAsyncUDP4(listenHandler *ListenHandler, ip string, p *port.Port, pkgFlag PkgFlag) {
@@ -730,6 +769,8 @@ func sourceIP6For(dst net.IP) net.IP {
 	return s
 }
 
+var pcapWriteMu sync.Mutex
+
 func sendWithHandler(destIP string, iface *net.Interface, l ...gopacket.SerializableLayer) error {
 	var err error
 
@@ -745,6 +786,10 @@ func sendWithHandler(destIP string, iface *net.Interface, l ...gopacket.Serializ
 		return errors.New("could not find correct pcap handler")
 	}
 
+	// The transport worker and the packets released by macWaiters can write to
+	// the same handle at once.
+	pcapWriteMu.Lock()
+	defer pcapWriteMu.Unlock()
 	for retries := 0; retries < maxRetries; retries++ {
 		err = handler.WritePacketData(data)
 		if err == nil {

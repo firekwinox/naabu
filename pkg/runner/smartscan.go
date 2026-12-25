@@ -138,6 +138,7 @@ func (r *Runner) runPredictiveScan(ctx context.Context, targets []*net.IPNet, ta
 		// Wait for in-flight SYN responses before the next retry
 		// so the retry can skip IPs that responded.
 		if shouldUseRawPackets && retry < r.options.Retries-1 {
+			r.scanner.WaitSent(ctx)
 			time.Sleep(timeout)
 		}
 	}
@@ -148,6 +149,7 @@ func (r *Runner) runPredictiveScan(ctx context.Context, targets []*net.IPNet, ta
 
 	// Let last in-flight SYN packets get responses.
 	if shouldUseRawPackets {
+		r.scanner.WaitSent(ctx)
 		time.Sleep(timeout)
 	}
 

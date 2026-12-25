@@ -4,6 +4,7 @@ import (
 	"errors"
 	"net"
 	"sync"
+	"sync/atomic"
 
 	"github.com/projectdiscovery/gologger"
 	"github.com/projectdiscovery/naabu/v2/pkg/privileges"
@@ -84,10 +85,19 @@ type ListenHandler struct {
 	// ReportClosed forwards port scan resets to TcpChan. Off by default: on a
 	// typical scan most ports are closed, and their resets would flood it.
 	ReportClosed bool
+	// pending counts the packets queued for this handler that have not been
+	// sent or dropped yet. It is a pointer for the same reason as doneOnce.
+	pending *atomic.Int64
+}
+
+func (l *ListenHandler) addPending(n int64) {
+	if l != nil && l.pending != nil {
+		l.pending.Add(n)
+	}
 }
 
 func NewListenHandler() *ListenHandler {
-	return &ListenHandler{Phase: &Phase{}, done: make(chan struct{}), doneOnce: &sync.Once{}}
+	return &ListenHandler{Phase: &Phase{}, done: make(chan struct{}), doneOnce: &sync.Once{}, pending: &atomic.Int64{}}
 }
 
 func Acquire(options *Options) (*ListenHandler, error) {

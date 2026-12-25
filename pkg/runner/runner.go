@@ -626,6 +626,7 @@ func (r *Runner) RunEnumeration(pctx context.Context) error {
 			discoverCidr(target6)
 		}
 
+		r.scanner.WaitSent(ctx)
 		if r.options.WarmUpTime > 0 {
 			time.Sleep(time.Duration(r.options.WarmUpTime) * time.Second)
 		}
@@ -717,6 +718,7 @@ func (r *Runner) RunEnumeration(pctx context.Context) error {
 			}
 		}
 		r.wgscan.Wait()
+		r.scanner.WaitSent(ctx)
 		stopScan()
 
 		time.Sleep(time.Duration(r.options.WarmUpTime) * time.Second)
@@ -1133,6 +1135,8 @@ func (r *Runner) RunEnumeration(pctx context.Context) error {
 				r.options.ResumeCfg.Unlock()
 			}
 		}
+
+		r.scanner.WaitSent(ctx)
 
 		// Sending is done; ending the budget here keeps warm-up and -sV from
 		// tripping a false "results are partial" warning.

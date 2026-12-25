@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"net"
 	"strings"
+	"sync"
+	"time"
 
 	"github.com/pkg/errors"
 	iputil "github.com/projectdiscovery/utils/ip"
@@ -163,8 +165,41 @@ func FindRouteForIp(ip net.IP, routes []*Route) (*Route, error) {
 	return nil, fmt.Errorf("route not found for %s", ip)
 }
 
+// interfaceAddrsTTL bounds how stale a cached interface address may be.
+const interfaceAddrsTTL = 5 * time.Second
+
+type interfaceKey struct {
+	index int
+	name  string
+}
+
+type cachedAddrs struct {
+	addrs   []net.Addr
+	fetched time.Time
+}
+
+var interfaceAddrsCache sync.Map // interfaceKey -> cachedAddrs
+
+// interfaceAddrs is iface.Addrs with a short cache. Raw scans look up a route
+// for every probe, and listing addresses takes about 2ms on Windows, which
+// limited a scan to roughly 500 packets per second.
+func interfaceAddrs(iface *net.Interface) ([]net.Addr, error) {
+	key := interfaceKey{index: iface.Index, name: iface.Name}
+	if v, ok := interfaceAddrsCache.Load(key); ok {
+		if cached := v.(cachedAddrs); time.Since(cached.fetched) < interfaceAddrsTTL {
+			return cached.addrs, nil
+		}
+	}
+	addrs, err := iface.Addrs()
+	if err != nil {
+		return nil, err
+	}
+	interfaceAddrsCache.Store(key, cachedAddrs{addrs: addrs, fetched: time.Now()})
+	return addrs, nil
+}
+
 func FindSourceIpForIp(route *Route, ip net.IP) (net.IP, error) {
-	addresses, err := route.NetworkInterface.Addrs()
+	addresses, err := interfaceAddrs(route.NetworkInterface)
 	if err != nil {
 		return nil, err
 	}
@@ -217,7 +252,7 @@ func FindRouteWithHwAndIp(hardwareAddr net.HardwareAddr, src net.IP, routes []*R
 		}
 
 		if src != nil {
-			addresses, err := route.NetworkInterface.Addrs()
+			addresses, err := interfaceAddrs(route.NetworkInterface)
 			if err != nil {
 				return nil, err
 			}

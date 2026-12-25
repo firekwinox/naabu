@@ -1,11 +1,8 @@
 package routing
 
 import (
-	"context"
 	"errors"
 	"net"
-	"os/exec"
-	"runtime"
 	"strings"
 	"sync"
 	"time"
@@ -14,57 +11,50 @@ import (
 var (
 	gatewayMacMu sync.RWMutex
 	GatewayMac   = make(map[string]net.HardwareAddr)
+	// failedMac records when an address last failed to resolve.
+	failedMac = make(map[string]time.Time)
+
+	errMacNotFound = errors.New("gateway mac not found")
 )
 
+// LookupMac returns what is already known about ip without any blocking
+// lookup. known is false when GetGatewayMac has to resolve the address first; a
+// known address with a nil MAC recently failed to resolve.
+func LookupMac(ip string) (mac net.HardwareAddr, known bool) {
+	gatewayMacMu.RLock()
+	defer gatewayMacMu.RUnlock()
+	if mac, ok := GatewayMac[ip]; ok {
+		return mac, true
+	}
+	failedAt, failed := failedMac[ip]
+	return nil, failed && time.Since(failedAt) < failedMacTTL
+}
+
+// GetGatewayMac returns the MAC of an on-link address, resolving it when it is
+// not cached. It can block for a few seconds on a host that does not answer.
 func GetGatewayMac(gateway string) (net.HardwareAddr, error) {
 	if gateway == "" {
-		return nil, errors.New("gateway mac not found")
+		return nil, errMacNotFound
 	}
-	gatewayMacMu.RLock()
-	if IP, ok := GatewayMac[gateway]; ok {
-		gatewayMacMu.RUnlock()
-		return IP, nil
-	}
-	gatewayMacMu.RUnlock()
-
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-	defer cancel()
-
-	var cmd *exec.Cmd
-	if runtime.GOOS == "windows" {
-		// Windows arp has no -n; -a dumps the table (optionally filtered by IP).
-		cmd = exec.CommandContext(ctx, "arp", "-a", gateway)
-	} else {
-		cmd = exec.CommandContext(ctx, "arp", "-n", gateway)
-	}
-	output, err := cmd.CombinedOutput()
-	if err != nil && runtime.GOOS != "windows" {
-		return nil, err
-	}
-
-	mac, parseErr := parseARPHardwareAddr(gateway, string(output))
-	if parseErr != nil {
-		// Some Windows builds ignore the IP filter; fall back to the full table.
-		if runtime.GOOS == "windows" {
-			fbCtx, fbCancel := context.WithTimeout(context.Background(), 3*time.Second)
-			cmd = exec.CommandContext(fbCtx, "arp", "-a")
-			fullOut, fullErr := cmd.CombinedOutput()
-			fbCancel()
-			if fullErr == nil {
-				mac, parseErr = parseARPHardwareAddr(gateway, string(fullOut))
-			}
+	if mac, known := LookupMac(gateway); known {
+		if mac == nil {
+			return nil, errMacNotFound
 		}
-		if parseErr != nil {
-			if err != nil {
-				return nil, err
-			}
-			return nil, parseErr
-		}
+		return mac, nil
 	}
+
+	mac, err := resolveMac(gateway)
 
 	gatewayMacMu.Lock()
+	defer gatewayMacMu.Unlock()
+	if err != nil {
+		if failedMacTTL > 0 {
+			failedMac[gateway] = time.Now()
+		}
+		return nil, err
+	}
+	delete(failedMac, gateway)
 	GatewayMac[gateway] = mac
-	gatewayMacMu.Unlock()
 	return mac, nil
 }
 
@@ -106,5 +96,5 @@ func parseARPHardwareAddr(ip, output string) (net.HardwareAddr, error) {
 			return mc, nil
 		}
 	}
-	return nil, errors.New("gateway mac not found")
+	return nil, errMacNotFound
 }
